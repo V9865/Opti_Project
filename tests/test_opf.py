@@ -67,6 +67,20 @@ def test_generator_at_limit_has_lower_marginal_cost() -> None:
     np.testing.assert_allclose(marginal[~at_max], r.lmp[0], atol=1e-5)
 
 
+def test_economic_dispatch_kkt_with_binding_limits() -> None:
+    # At 300 MW generators 2, 4 and 5 are at P_max. The KKT check must use their
+    # multipliers: marginal cost = price - mu_upper, not marginal cost = price.
+    model = EconomicDispatch(CASE)
+    r = model.solve(load_scale=300 / CASE.demand.sum())
+    mu_lower, mu_upper = model.limit_multipliers()
+    marginal = CASE.b + 2 * CASE.c * r.dispatch
+    at_max = r.dispatch >= CASE.p_max - 1e-6
+    assert list(np.flatnonzero(at_max) + 1) == [2, 4, 5]
+    np.testing.assert_allclose(marginal, r.lmp[0] - mu_upper + mu_lower, atol=1e-6)
+    assert np.all(mu_upper[at_max] > 0.1) and np.all(mu_upper[~at_max] < 1e-6)
+    assert model.kkt_residual() < 1e-7
+
+
 def test_economic_dispatch_infeasible_above_capacity() -> None:
     assert EconomicDispatch(CASE).solve(load_scale=340 / 189.2).status == "infeasible"
 
@@ -138,6 +152,24 @@ def test_sweeps() -> None:
     assert sweep[0]["binding_lines"] == ""
     assert next(r for r in sweep if r["scale"] == 0.76)["binding_lines"] == "6-8"
     assert sweep[-1]["status"] == "infeasible"
-    demand = experiments.demand_sweep(CASE)
+    demand = experiments.ed_demand_sweep(CASE)
     prices = [r["price"] for r in demand]
     assert all(b >= a for a, b in zip(prices, prices[1:]))   # price rises with demand
+
+
+def test_network_demand_sweep() -> None:
+    rows = experiments.network_demand_sweep(CASE)
+    by_scale = {r["scale"]: r for r in rows}
+    assert by_scale[1.0]["binding_lines"] == ""
+    assert by_scale[1.0]["congestion_cost"] == pytest.approx(0, abs=1e-6)
+    assert by_scale[1.2]["binding_lines"] == "25-27"
+    assert by_scale[1.35]["congestion_cost"] > 1          # congestion costs money
+    assert by_scale[1.35]["lmp_spread"] > 1               # and separates the prices
+    assert by_scale[1.5]["status"] == "infeasible"        # network limit, not generation
+    assert by_scale[1.5]["ed_status"] == "optimal"
+
+
+def test_load_boundaries() -> None:
+    total = CASE.demand.sum()
+    assert experiments.first_congestion_load(CASE) * total == pytest.approx(222.3, abs=0.1)
+    assert experiments.max_network_load(CASE) * total == pytest.approx(259.5, abs=0.1)

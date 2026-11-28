@@ -94,3 +94,24 @@ def line_loading(case: Case, loadings: dict[str, np.ndarray], path: Path) -> Non
     ax.grid(axis="y", alpha=0.3)
     ax.legend()
     _save(fig, path)
+
+
+def network_demand(network_rows: list[dict], first_congestion_mw: float,
+                   max_load_mw: float, capacity_mw: float, path: Path) -> None:
+    """Figure 5: what the network adds as demand grows (DC-OPF compared with ED)."""
+    rows = [r for r in network_rows if r["status"] == "optimal"]
+    demand = [r["demand_mw"] for r in rows]
+    fig, (top, bottom) = plt.subplots(2, 1, figsize=(8, 7), sharex=True)
+    top.plot(demand, [r["congestion_cost"] for r in rows], "o-", ms=3)
+    top.set(ylabel="Congestion cost ($/h)\nDC-OPF minus economic dispatch",
+            title="Figure 5: Effect of growing demand on the network")
+    bottom.plot(demand, [r["lmp_spread"] for r in rows], "o-", ms=3, color="tab:orange")
+    bottom.set(xlabel="Total demand (MW)", ylabel="LMP spread, max − min ($/MWh)")
+    for ax in (top, bottom):
+        ax.axvline(first_congestion_mw, ls="--", color="gray",
+                   label=f"First congestion ({first_congestion_mw:.1f} MW)")
+        ax.axvspan(max_load_mw, capacity_mw, color="tab:red", alpha=0.15,
+                   label=f"Network cannot carry it ({max_load_mw:.1f}–{capacity_mw:.0f} MW)")
+        ax.grid(alpha=0.3)
+    top.legend(loc="upper left")
+    _save(fig, path)

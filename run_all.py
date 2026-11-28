@@ -50,11 +50,16 @@ def main() -> None:
     print("Running sweeps ...")
     congestion = experiments.congestion_sweep(case)
     write_csv(congestion, "congestion_sweep.csv")
-    demand = experiments.demand_sweep(case)
-    write_csv(demand, "demand_sweep.csv")
+    demand = experiments.ed_demand_sweep(case)
+    write_csv(demand, "ed_demand_sweep.csv")
+    network_demand = experiments.network_demand_sweep(case)
+    write_csv(network_demand, "network_demand_sweep.csv")
     kinks = experiments.generator_limit_demands(case)
     first_congestion = experiments.first_congestion_scale(case)
     infeasible_below = experiments.infeasibility_scale(case)
+    congestion_load = experiments.first_congestion_load(case)
+    max_load = experiments.max_network_load(case)
+    total_demand = case.demand.sum()
     checks = (experiments.price_check(case, bus=8)
               + experiments.price_check(case, bus=8, rate_scale=0.75))
     write_csv(checks, "price_check.csv")
@@ -67,6 +72,8 @@ def main() -> None:
     congested = dc_model.solve(rate_scale=0.75)
     plots.line_loading(case, {"ratings 100%": base.loading, "ratings 75%": congested.loading},
                        RESULTS / "fig4_line_loading.png")
+    plots.network_demand(network_demand, congestion_load * total_demand, max_load * total_demand,
+                         case.p_max.sum(), RESULTS / "fig5_network_demand.png")
 
     # ---------------------------------------------------------------- summary
     print(f"\n{LINE}\nSUMMARY OF RESULTS  (solver: CVXPY + Clarabel)\n{LINE}")
@@ -76,6 +83,16 @@ def main() -> None:
     print("  Dispatch (MW): " + ", ".join(f"G{i + 1} {p:.2f}" for i, p in enumerate(base.dispatch)))
     print("  Marginal cost of each generator: "
           + ", ".join(f"{m:.4f}" for m in case.b + 2 * case.c * base.dispatch))
+    print("  (all equal to the price, because no generator is at a limit)")
+    ed_model = EconomicDispatch(case)
+    high = ed_model.solve(load_scale=300 / total_demand)
+    _, mu_upper = ed_model.limit_multipliers()
+    at_max = [i for i in range(case.n_gen) if high.dispatch[i] >= case.p_max[i] - 1e-6]
+    print(f"  At 300 MW (price {high.lmp[0]:.4f}), generators at P_max run below the price;")
+    print("  KKT: marginal cost = price - mu_upper:")
+    for i in at_max:
+        print(f"    G{i + 1}: {case.b[i] + 2 * case.c[i] * high.dispatch[i]:.4f} "
+              f"= {high.lmp[0]:.4f} - {mu_upper[i]:.4f}")
 
     print("\nValidation (OSQP as a second solver; KKT residual of the Clarabel solution):")
     print(f"  {'Problem':<8}{'Scenario':<13}{'Cost':>9}{'|dCost|':>10}{'|dP|':>10}"
@@ -107,11 +124,22 @@ def main() -> None:
               f" binding {', '.join(case.line_name(k) for k in r.binding_lines)}")
     print(f"  Infeasible below {infeasible_below * 100:.2f}% of ratings")
 
+    print("\nGrowing demand with the network (DC-OPF, every bus load scaled together):")
+    print(f"  First congestion at {congestion_load * total_demand:.1f} MW "
+          f"(load x {congestion_load:.4f})")
+    for target in (1.2, 1.35):
+        r = next(x for x in network_demand if abs(x["scale"] - target) < 1e-9)
+        print(f"  At {r['demand_mw']:.1f} MW: cost {r['cost']:.2f} $/h "
+              f"(+{r['congestion_cost']:.2f} vs no network), LMPs {r['lmp_min']:.2f} to "
+              f"{r['lmp_max']:.2f}, binding {r['binding_lines'].replace(';', ', ')}")
+    print(f"  The network can carry at most {max_load * total_demand:.1f} MW, although the "
+          f"generators could supply {case.p_max.sum():.0f} MW")
+
     in_range = [k for k in kinks if k[2] <= max(r["demand_mw"] for r in demand)]
-    print("\nDemand at which each generator reaches its limit (kinks in Figure 1):")
+    print("\nEconomic dispatch: demand at which each generator reaches its limit (Figure 1 kinks):")
     print("  " + ", ".join(f"G{g} {d:.2f} MW" for g, _, d in in_range))
 
-    n_solves = len(congestion) + len(demand) + 2 * len(validation)
+    n_solves = len(congestion) + len(demand) + 2 * len(network_demand) + 2 * len(validation)
     print(f"\n{n_solves}+ optimisation problems solved in {time.perf_counter() - start:.1f} s")
     print(f"Tables and figures saved in {RESULTS}\n{LINE}")
 

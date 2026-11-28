@@ -9,6 +9,7 @@ the electricity prices are read directly from those duals.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 
 import cvxpy as cp
@@ -47,7 +48,13 @@ class Result:
 
 
 def _status(problem: cp.Problem) -> str:
+    """Map CVXPY's status to "optimal" or "infeasible"; stop on anything else."""
     if problem.status == cp.OPTIMAL:
+        return "optimal"
+    if problem.status == cp.OPTIMAL_INACCURATE:
+        # Can happen very close to the infeasibility boundary: the solution is
+        # usable but less precise than requested, so keep it and say so.
+        warnings.warn("solver reported an inaccurate optimal solution", RuntimeWarning)
         return "optimal"
     if problem.status in (cp.INFEASIBLE, cp.INFEASIBLE_INACCURATE):
         return "infeasible"
@@ -66,7 +73,9 @@ class EconomicDispatch:
         self.load_scale = cp.Parameter(nonneg=True, value=1.0)
         self.p = cp.Variable(case.n_gen)
         self.balance = cp.sum(self.p) == case.demand.sum() * self.load_scale
-        constraints = [self.balance, self.p >= case.p_min, self.p <= case.p_max]
+        self.gen_lower = self.p >= case.p_min
+        self.gen_upper = self.p <= case.p_max
+        constraints = [self.balance, self.gen_lower, self.gen_upper]
         self.problem = cp.Problem(cp.Minimize(_cost(case, self.p)), constraints)
 
     def solve(self, load_scale: float = 1.0, solver: str = DEFAULT_SOLVER, **opts) -> Result:
@@ -85,6 +94,37 @@ class EconomicDispatch:
             lmp=np.array([price]),
             solve_time=self.problem.solver_stats.solve_time or np.nan,
         )
+
+
+    def kkt_residual(self) -> float:
+        """Largest violation of the KKT conditions at the last solution.
+
+        Stationarity for generator i is
+            b_i + 2 c_i P_i - lambda - mu_lower_i + mu_upper_i = 0,
+        so a generator strictly inside its limits runs at marginal cost = lambda,
+        one at P_max has marginal cost = lambda - mu_upper_i <= lambda, and one at
+        P_min has marginal cost = lambda + mu_lower_i >= lambda. The check uses
+        the solver's multipliers, so it is valid whether or not limits are binding.
+        (CVXPY's sign convention: its balance dual y equals -lambda.)
+        """
+        case = self.case
+        p = self.p.value
+        y = float(self.balance.dual_value)
+        mu_lo, mu_hi = self.gen_lower.dual_value, self.gen_upper.dual_value
+        terms = [
+            np.abs(case.b + 2 * case.c * p + y - mu_lo + mu_hi).max(),          # stationarity
+            abs(p.sum() - case.demand.sum() * self.load_scale.value),          # balance
+            max(0.0, (case.p_min - p).max(), (p - case.p_max).max()),          # limits
+            max(0.0, -min(mu_lo.min(), mu_hi.min())),                          # dual feasibility
+            np.abs(np.concatenate([mu_lo * (case.p_min - p),
+                                   mu_hi * (p - case.p_max)])).max(),          # complementarity
+        ]
+        return float(max(terms))
+
+    def limit_multipliers(self) -> tuple[np.ndarray, np.ndarray]:
+        """Multipliers (mu_lower, mu_upper) of the generator limits at the last solution."""
+        return (np.asarray(self.gen_lower.dual_value).copy(),
+                np.asarray(self.gen_upper.dual_value).copy())
 
 
 class DCOPF:

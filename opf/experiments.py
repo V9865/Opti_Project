@@ -1,9 +1,11 @@
-"""Experiments: validation, congestion sweep, demand sweep and price checks.
+"""Experiments: validation, rating and demand sweeps, boundaries and price checks.
 
 Every function returns plain Python data; run_all.py writes it to results/.
 """
 
 from __future__ import annotations
+
+import warnings
 
 import cvxpy as cp
 import numpy as np
@@ -26,18 +28,20 @@ def validation(case: Case) -> list[dict]:
     """Check Clarabel against a second solver (OSQP) and against the KKT conditions."""
     rows = []
     ed = EconomicDispatch(case)
-    main = ed.solve()
-    other = ed.solve(solver=cp.OSQP, **OSQP_SETTINGS)
-    marginal = case.b + 2 * case.c * main.dispatch
-    rows.append(dict(
-        problem="ED", scenario="base", cost=main.cost,
-        osqp_cost_diff=abs(other.cost - main.cost),
-        osqp_max_dp=np.abs(other.dispatch - main.dispatch).max(),
-        osqp_max_dlmp=np.abs(other.lmp - main.lmp).max(),
-        # ED check: every generator strictly inside its limits runs at marginal cost = price
-        kkt_residual=np.abs(marginal - main.lmp[0]).max(),
-        solve_time_ms=1e3 * main.solve_time,
-    ))
+    # Base case (all generators inside their limits) and 300 MW (some at P_max),
+    # so the KKT check is exercised with binding generator limits as well.
+    for label, load in [("base", 1.0), ("300 MW", 300 / case.demand.sum())]:
+        main = ed.solve(load_scale=load)
+        kkt = ed.kkt_residual()
+        other = ed.solve(load_scale=load, solver=cp.OSQP, **OSQP_SETTINGS)
+        rows.append(dict(
+            problem="ED", scenario=label, cost=main.cost,
+            osqp_cost_diff=abs(other.cost - main.cost),
+            osqp_max_dp=np.abs(other.dispatch - main.dispatch).max(),
+            osqp_max_dlmp=np.abs(other.lmp - main.lmp).max(),
+            kkt_residual=kkt,
+            solve_time_ms=1e3 * main.solve_time,
+        ))
 
     dc = DCOPF(case)
     for label, load, rate in [("base", 1.0, 1.0), ("ratings 75%", 1.0, 0.75),
@@ -76,17 +80,50 @@ def congestion_sweep(case: Case, start: float = 1.0, stop: float = 0.70,
     return rows
 
 
-def demand_sweep(case: Case, start: float = 0.5, stop: float = 1.75,
-                 step: float = 0.025) -> list[dict]:
-    """Economic dispatch for load scale factors from `start` to `stop`."""
+def ed_demand_sweep(case: Case, start: float = 0.5, stop: float = 1.75,
+                    step: float = 0.025) -> list[dict]:
+    """Economic dispatch (no network) for load scale factors from `start` to `stop`.
+
+    Shows how the single system price rises with total demand and where each
+    generator reaches its limit. It says nothing about the network: for that,
+    see network_demand_sweep().
+    """
     model = EconomicDispatch(case)
     rows = []
     for scale in np.round(np.arange(start, stop + 1e-9, step), 3):
         r = model.solve(load_scale=scale)
         row = dict(scale=float(scale), demand_mw=case.demand.sum() * scale, status=r.status)
         if r.optimal:
+            mu_lo, mu_hi = model.limit_multipliers()
             row.update(cost=r.cost, price=r.lmp[0],
-                       **{f"P{i + 1}": v for i, v in enumerate(r.dispatch)})
+                       **{f"P{i + 1}": v for i, v in enumerate(r.dispatch)},
+                       **{f"mu_upper{i + 1}": v for i, v in enumerate(mu_hi)})
+        rows.append(row)
+    return rows
+
+
+def network_demand_sweep(case: Case, start: float = 0.5, stop: float = 1.75,
+                         step: float = 0.025, rate_scale: float = 1.0) -> list[dict]:
+    """DC-OPF for the same load scale factors, with the full network and line limits.
+
+    Every bus load is scaled by the same factor. The cost difference from
+    economic dispatch is the cost of congestion, and the LMP spread shows how
+    far nodal prices separate.
+    """
+    network, no_network = DCOPF(case), EconomicDispatch(case)
+    rows = []
+    for scale in np.round(np.arange(start, stop + 1e-9, step), 3):
+        r = network.solve(load_scale=scale, rate_scale=rate_scale)
+        e = no_network.solve(load_scale=scale)
+        row = dict(scale=float(scale), demand_mw=case.demand.sum() * scale, status=r.status,
+                   ed_status=e.status, ed_cost=e.cost if e.optimal else np.nan)
+        if r.optimal:
+            row.update(
+                cost=r.cost, congestion_cost=r.cost - e.cost,
+                lmp_min=r.lmp.min(), lmp_max=r.lmp.max(), lmp_spread=r.lmp.max() - r.lmp.min(),
+                binding_lines=";".join(case.line_name(k) for k in r.binding_lines),
+                **{f"lmp_bus{case.bus_ids[k]}": v for k, v in enumerate(r.lmp)},
+            )
         rows.append(row)
     return rows
 
@@ -107,12 +144,22 @@ def generator_limit_demands(case: Case) -> list[tuple[int, float, float]]:
     return sorted(out, key=lambda item: item[2])
 
 
-def boundary(case: Case, low: float, high: float, test, tol: float = 1e-5) -> float:
-    """Bisect for the rating scale where test(result) changes from True (high) to False (low)."""
+def boundary(case: Case, low: float, high: float, test, vary: str = "rate",
+             tol: float = 1e-5) -> float:
+    """Bisect for the scale factor where test(result) switches.
+
+    test(result) must be True at `high` and False at `low`. `vary` chooses which
+    factor changes: "rate" (line ratings) or "load" (every bus demand).
+    """
     model = DCOPF(case)
     while high - low > tol:
         mid = 0.5 * (low + high)
-        if test(model.solve(rate_scale=mid)):
+        with warnings.catch_warnings():
+            # Right at the feasibility boundary the solver may report reduced
+            # accuracy; that is expected here and does not change the answer.
+            warnings.simplefilter("ignore")
+            result = model.solve(rate_scale=mid) if vary == "rate" else model.solve(load_scale=mid)
+        if test(result):
             high = mid
         else:
             low = mid
@@ -120,13 +167,24 @@ def boundary(case: Case, low: float, high: float, test, tol: float = 1e-5) -> fl
 
 
 def first_congestion_scale(case: Case) -> float:
-    """Largest rating scale at which some line becomes binding."""
+    """Largest rating scale at which some line becomes binding (base demand)."""
     return boundary(case, 0.70, 1.0, lambda r: r.optimal and not r.binding_lines)
 
 
 def infeasibility_scale(case: Case) -> float:
-    """Rating scale below which no dispatch can meet the demand."""
+    """Rating scale below which no dispatch can meet the base demand."""
     return boundary(case, 0.50, 1.0, lambda r: r.optimal)
+
+
+def first_congestion_load(case: Case) -> float:
+    """Smallest load scale at which some line becomes binding (full ratings)."""
+    # test is True on the high side, so ask "is it congested or infeasible?"
+    return boundary(case, 0.5, 2.0, lambda r: not (r.optimal and not r.binding_lines), vary="load")
+
+
+def max_network_load(case: Case) -> float:
+    """Largest load scale the network can carry within its line ratings."""
+    return boundary(case, 0.5, 2.0, lambda r: not r.optimal, vary="load")
 
 
 def price_check(case: Case, bus: int, rate_scale: float = 1.0,
