@@ -8,14 +8,14 @@ import pytest
 
 from opf import experiments
 from opf.case import load_case
-from opf.model import DCOPF, EconomicDispatch
+from opf.model import SCOPF, EconomicDispatch, network_matrices
 
 CASE = load_case(Path(__file__).resolve().parents[1] / "data" / "case30.m")
 
 
 @pytest.fixture(scope="module")
-def dcopf() -> DCOPF:
-    return DCOPF(CASE)
+def scopf() -> SCOPF:
+    return SCOPF(CASE)
 
 
 # ----------------------------------------------------------------- data
@@ -38,8 +38,9 @@ def test_all_lines_have_finite_ratings() -> None:
     assert CASE.rating.min() >= 16 and CASE.rating.max() <= 130
 
 
-def test_b_bus_has_rank_n_minus_one(dcopf: DCOPF) -> None:
-    assert np.linalg.matrix_rank(dcopf.b_bus) == CASE.n_bus - 1
+def test_b_bus_has_rank_n_minus_one() -> None:
+    _, b_bus = network_matrices(CASE, np.ones(CASE.n_line, dtype=bool))
+    assert np.linalg.matrix_rank(b_bus) == CASE.n_bus - 1
 
 
 # ----------------------------------------------------- economic dispatch
@@ -85,51 +86,82 @@ def test_economic_dispatch_infeasible_above_capacity() -> None:
     assert EconomicDispatch(CASE).solve(load_scale=340 / 189.2).status == "infeasible"
 
 
-# ------------------------------------------------------------------ DC-OPF
-def test_dcopf_base_equals_economic_dispatch(dcopf: DCOPF) -> None:
-    r = dcopf.solve()
+# ------------------------------------------------------------------ SC-OPF
+def test_contingency_set(scopf: SCOPF) -> None:
+    assert len(scopf.contingencies) == 38
+    isolated = {CASE.line_name(k): [int(CASE.bus_ids[b]) for b in buses]
+                for k, buses in scopf.unsecurable.items()}
+    assert isolated == {"9-11": [11], "12-13": [13], "25-26": [26]}
+
+
+def test_without_contingencies_is_plain_dcopf() -> None:
+    r = SCOPF(CASE, contingencies=[]).solve()
     assert r.cost == pytest.approx(EconomicDispatch(CASE).solve().cost, abs=1e-6)
     np.testing.assert_allclose(r.lmp, 3.789196, atol=1e-5)
-    assert r.binding_lines == []
-    assert r.loading.max() == pytest.approx(0.764, abs=1e-3)
+    assert r.binding_lines == [] and r.binding_outages == []
 
 
-def test_dcopf_congested_75(dcopf: DCOPF) -> None:
-    r = dcopf.solve(rate_scale=0.75)
-    assert r.cost == pytest.approx(565.9656, abs=1e-3)
-    assert r.lmp.min() == pytest.approx(3.6524, abs=1e-3)
-    assert r.lmp.max() == pytest.approx(7.1828, abs=1e-3)
-    assert sorted(CASE.line_name(k) for k in r.binding_lines) == ["25-27", "6-8"]
+def test_scopf_base_case(scopf: SCOPF) -> None:
+    r = scopf.solve()
+    assert r.cost == pytest.approx(565.3527, abs=1e-3)
+    np.testing.assert_allclose(r.dispatch, [45.55, 59.20, 22.58, 29.00, 16.44, 16.44], atol=5e-3)
+    assert r.binding_lines == []                       # intact network not congested
+    assert [(CASE.line_name(a), CASE.line_name(b)) for a, b in r.binding_outages] == [("28-27", "25-27")]
+    assert r.lmp.min() == pytest.approx(3.7337, abs=1e-3)
+    assert r.lmp.max() == pytest.approx(3.8219, abs=1e-3)
 
 
-def test_dcopf_infeasible_at_70(dcopf: DCOPF) -> None:
-    assert dcopf.solve(rate_scale=0.70).status == "infeasible"
+def test_dispatch_is_secure_for_every_outage(scopf: SCOPF) -> None:
+    # Re-check independently: with the SC-OPF dispatch, solve the DC power flow
+    # for each secured outage and confirm no line exceeds its rating.
+    r = scopf.solve(rate_scale=0.95)
+    gen_map = np.zeros((CASE.n_bus, CASE.n_gen))
+    gen_map[CASE.gen_bus, np.arange(CASE.n_gen)] = 1
+    injection = gen_map @ r.dispatch - CASE.demand
+    keep = [b for b in range(CASE.n_bus) if b != CASE.ref_bus]
+    for outage in scopf.contingencies:
+        in_service = np.ones(CASE.n_line, dtype=bool)
+        in_service[outage] = False
+        flow_matrix, b_bus = network_matrices(CASE, in_service)
+        theta = np.zeros(CASE.n_bus)
+        theta[keep] = np.linalg.solve(CASE.base_mva * b_bus[np.ix_(keep, keep)], injection[keep])
+        flows = flow_matrix @ theta
+        assert np.all(np.abs(flows) <= CASE.rating[in_service] * 0.95 + 1e-6)
 
 
-def test_power_balance_and_limits(dcopf: DCOPF) -> None:
-    r = dcopf.solve(rate_scale=0.72)
+def test_bus8_pocket_sets_the_limits(scopf: SCOPF) -> None:
+    # Bus 8 (30 MW, no generator) is fed by two 32 MW lines; after losing one,
+    # the other carries all 30 MW, so ratings must be >= 30/32 of nominal.
+    assert scopf.solve(rate_scale=30 / 32 + 1e-3).optimal
+    assert scopf.solve(rate_scale=30 / 32 - 1e-3).status == "infeasible"
+
+
+def test_power_balance_and_limits(scopf: SCOPF) -> None:
+    r = scopf.solve(rate_scale=0.95)
     assert r.dispatch.sum() == pytest.approx(CASE.demand.sum(), abs=1e-6)   # lossless network
-    assert np.all(r.loading <= 1 + 1e-7)
+    assert np.all(r.worst_loading <= 1 + 1e-7)
     assert np.all(r.dispatch >= CASE.p_min - 1e-7) and np.all(r.dispatch <= CASE.p_max + 1e-7)
 
 
-@pytest.mark.parametrize("rate", [1.0, 0.75, 0.72])
-def test_kkt_conditions_hold(dcopf: DCOPF, rate: float) -> None:
-    r = dcopf.solve(rate_scale=rate)
-    assert dcopf.kkt_residual(r, rate) < 1e-7
+@pytest.mark.parametrize("load,rate", [(1.0, 1.0), (1.0, 0.95), (1.05, 1.0)])
+def test_kkt_conditions_hold(scopf: SCOPF, load: float, rate: float) -> None:
+    scopf.solve(load_scale=load, rate_scale=rate)
+    assert scopf.kkt_residual() < 1e-7
 
 
-@pytest.mark.parametrize("rate", [1.0, 0.75])
-def test_second_solver_agrees(dcopf: DCOPF, rate: float) -> None:
-    main = dcopf.solve(rate_scale=rate)
-    other = dcopf.solve(rate_scale=rate, solver=cp.OSQP, **experiments.OSQP_SETTINGS)
+@pytest.mark.parametrize("rate", [1.0, 0.95])
+def test_second_solver_agrees(scopf: SCOPF, rate: float) -> None:
+    main = scopf.solve(rate_scale=rate)
+    other = scopf.solve(rate_scale=rate, solver=cp.OSQP, **experiments.OSQP_SETTINGS)
     assert other.cost == pytest.approx(main.cost, abs=1e-4)
     np.testing.assert_allclose(other.lmp, main.lmp, atol=1e-4)
 
 
 # ------------------------------------------------------------- experiments
 def test_price_is_marginal_cost() -> None:
-    for rate in (1.0, 0.75):
+    # The SC-OPF price is the sum of a bus's balance multipliers over all cases;
+    # a finite-difference cost increase must converge to it.
+    for rate in (1.0, 0.95):
         small = experiments.price_check(CASE, bus=8, rate_scale=rate, steps=(0.001,))[0]
         assert small["cost_increase_per_mw"] == pytest.approx(small["lmp"], rel=1e-3)
 
@@ -141,35 +173,31 @@ def test_generator_limit_demands() -> None:
     assert kinks[3] == pytest.approx(CASE.p_max.sum(), abs=0.01)   # last one = total capacity
 
 
-def test_boundaries() -> None:
-    assert experiments.first_congestion_scale(CASE) == pytest.approx(0.7644, abs=1e-3)
-    assert experiments.infeasibility_scale(CASE) == pytest.approx(0.7167, abs=1e-3)
-
-
-def test_sweeps() -> None:
-    sweep = experiments.congestion_sweep(CASE)
-    assert len(sweep) == 61
-    assert sweep[0]["binding_lines"] == ""
-    assert next(r for r in sweep if r["scale"] == 0.76)["binding_lines"] == "6-8"
-    assert sweep[-1]["status"] == "infeasible"
-    demand = experiments.ed_demand_sweep(CASE)
-    prices = [r["price"] for r in demand]
-    assert all(b >= a for a, b in zip(prices, prices[1:]))   # price rises with demand
-
-
-def test_network_demand_sweep() -> None:
-    rows = experiments.network_demand_sweep(CASE)
-    by_scale = {r["scale"]: r for r in rows}
-    assert by_scale[1.0]["binding_lines"] == ""
-    assert by_scale[1.0]["congestion_cost"] == pytest.approx(0, abs=1e-6)
-    assert by_scale[1.2]["binding_lines"] == "25-27"
-    assert by_scale[1.35]["congestion_cost"] > 1          # congestion costs money
-    assert by_scale[1.35]["lmp_spread"] > 1               # and separates the prices
-    assert by_scale[1.5]["status"] == "infeasible"        # network limit, not generation
-    assert by_scale[1.5]["ed_status"] == "optimal"
+def test_rating_boundaries() -> None:
+    assert experiments.first_binding_scale(CASE) == pytest.approx(1.2060, abs=1e-3)
+    assert experiments.infeasibility_scale(CASE) == pytest.approx(30 / 32, abs=1e-4)
 
 
 def test_load_boundaries() -> None:
     total = CASE.demand.sum()
-    assert experiments.first_congestion_load(CASE) * total == pytest.approx(222.3, abs=0.1)
-    assert experiments.max_network_load(CASE) * total == pytest.approx(259.5, abs=0.1)
+    assert experiments.first_binding_load(CASE) * total == pytest.approx(178.2, abs=0.1)
+    assert experiments.max_secure_load(CASE) * total == pytest.approx(total * 32 / 30, abs=0.05)
+
+
+def test_sweeps() -> None:
+    sweep = experiments.rating_sweep(CASE)
+    assert len(sweep) == 81
+    assert sweep[0]["binding_after_outage"] == ""                 # 130% ratings: no limit binds
+    assert next(r for r in sweep if r["scale"] == 1.0)["binding_after_outage"] == "28-27 out>25-27"
+    assert sweep[-1]["status"] == "infeasible"                    # 90%: below 30/32
+    demand = experiments.ed_demand_sweep(CASE)
+    prices = [r["price"] for r in demand]
+    assert all(b >= a for a, b in zip(prices, prices[1:]))       # price rises with demand
+
+
+def test_network_demand_sweep() -> None:
+    by_scale = {r["scale"]: r for r in experiments.network_demand_sweep(CASE)}
+    assert by_scale[0.9]["network_cost"] == pytest.approx(0, abs=1e-6)
+    assert by_scale[1.05]["network_cost"] > 0.4                  # security costs money
+    assert by_scale[1.1]["status"] == "infeasible"               # beyond 201.8 MW
+    assert by_scale[1.1]["ed_status"] == "optimal"               # generation is not the limit

@@ -1,42 +1,55 @@
-# Economic Dispatch and DC Optimal Power Flow with CVXPY
+# Economic Dispatch and N-1 Security-Constrained DC Optimal Power Flow with CVXPY
 
-A self-contained reference implementation of economic dispatch (ED) and DC optimal
-power flow (DC-OPF) with transmission line limits on the IEEE 30-bus test system,
+A self-contained reference implementation of economic dispatch (ED) and preventive
+N-1 security-constrained DC optimal power flow (SC-OPF) on the IEEE 30-bus test system,
 solved with an established convex-optimization solver. One command builds the models,
 runs every experiment, checks the answers, draws the figures and prints a summary.
 The full write-up is in [REPORT.md](REPORT.md).
 
 ## Scope
 
-This project solves **DC-OPF with transmission constraints**: generator limits and
-the thermal rating of every line in the intact network. It is **not
-security-constrained OPF (SC-OPF)**. It does not model contingencies such as N-1 line
-or generator outages, so a dispatch found here may overload lines if any element
-fails. See [Assumptions and limitations](#assumptions-and-limitations).
+The network model is **preventive N-1 SC-OPF** with DC power flow: one generator
+dispatch must keep every line within its rating in the intact network **and** after
+the outage of any single line.
+
+- **38 of the 41 line outages are secured.** The other three cut a bus off from the
+  rest of the network (9–11 isolates bus 11, 12–13 isolates bus 13 and its generator
+  G6, 25–26 isolates bus 26 and its 3.5 MW load). No dispatch can prevent the effect
+  of those outages, so they are reported, not secured.
+- **Generator outages are not secured.** That would need reserve and post-outage
+  redispatch, which this model does not include.
+- Post-outage limits use the normal ratings, because this case gives identical normal
+  and emergency ratings.
+
+`SCOPF(case, contingencies=[])` gives plain DC-OPF (intact network only); the code uses
+it once, to report the cost of N-1 security.
 
 ## The problem
 
 A grid operator chooses how much each generator produces so that demand is met at
-minimum cost, every generator stays within its limits and no transmission line
-exceeds its rating.
+minimum cost, every generator stays within its limits and no transmission line exceeds
+its rating, before or after any single line outage.
 
 - **Economic dispatch** ignores the network:
   minimise Σ(b_i P_i + c_i P_i²) subject to Σ P_i = D and P_min ≤ P ≤ P_max.
-- **DC optimal power flow** adds the network with the linear DC power-flow model. The
-  variables are the generator outputs P and the bus voltage angles θ:
+- **SC-OPF** adds the network, once for the intact case and once for each secured
+  outage c. The generator outputs P are shared (the dispatch is fixed before an
+  outage); each case has its own bus angles θ_c, because flows re-route:
 
   ```
   minimise    Σ (b_i P_i + c_i P_i²)
-  subject to  C_g P − S_base B_bus θ = d          (power balance at each bus)
-              θ_ref = 0                            (reference angle)
-              |S_base diag(1/x) C θ| ≤ F_max       (line ratings, intact network)
-              P_min ≤ P ≤ P_max                    (generator limits)
+  subject to  for c = intact, outage 1, ..., outage 38:
+                C_g P − S_base B_c θ_c = d          (power balance at each bus)
+                θ_c,ref = 0                          (reference angle)
+                |S_base diag(1/x_c) C_c θ_c| ≤ F_max (line ratings in that case)
+              P_min ≤ P ≤ P_max                      (generator limits)
   ```
 
-Both are **convex quadratic programs**: the costs are convex quadratics (c_i > 0) and
-every constraint is linear, so the solver's answer is the global optimum and the KKT
-conditions certify it. The multiplier of each bus's power-balance constraint is the
-**locational marginal price (LMP)**: the cost of serving one more MW at that bus.
+Both are **convex quadratic programs** (convex quadratic costs, linear constraints), so
+the solver's answer is the global optimum and the KKT conditions certify it. Because
+each bus's demand d_k appears in all 39 cases, its **locational marginal price** (the
+cost of one more MW at that bus) is the **sum of its balance multipliers over all
+cases**, not just the intact-network one.
 
 ## Assumptions and limitations
 
@@ -50,7 +63,8 @@ The DC power-flow model is a linear approximation of the real (AC) network:
 - **Flat voltage magnitudes.** Every bus is assumed to be at 1.0 p.u.; voltage limits
   are not modelled.
 - **Small angle differences** across lines, so sin(θ_i − θ_j) ≈ θ_i − θ_j.
-- **No contingencies (not SC-OPF).** Only the intact network is checked.
+- **Line outages only, preventive only.** No generator contingencies, no corrective
+  (post-outage) redispatch, no emergency ratings above normal ratings.
 - **All generators are online** with fixed quadratic costs (no unit commitment).
 - **Uniform load scaling.** In the demand experiments every bus load is scaled by the
   same factor.
@@ -65,8 +79,8 @@ DC model itself is not measured here.
 - **Clarabel** is an interior-point solver for convex conic problems, including QPs.
   It is robust, detects infeasibility reliably, and gives accurate duals, which this
   problem needs because the prices are the main result. Tolerances are tightened to
-  1e-10 (`opf/model.py`); each solve still takes under a millisecond.
-- The models use **CVXPY parameters** for the load and line-rating scale factors, so
+  1e-10 (`opf/model.py`); the 39-case SC-OPF still solves in about 15 ms.
+- The models use **CVXPY parameters** for the demand and line-rating scale factors, so
   each sweep re-solves one compiled problem instead of rebuilding it.
 - **OSQP**, a different QP algorithm, re-solves key cases as an independent check.
 
@@ -74,22 +88,25 @@ DC model itself is not measured here.
 
 | | Value |
 |---|---|
-| Base-case cost (ED = DC-OPF, no congestion) | 565.21 $/h |
-| Base-case price | 3.7892 $/MWh at every bus |
+| Base-case cost (189.2 MW) | 565.35 $/h with N-1 security (565.21 for the intact network only) |
+| Base-case prices | 3.7337 to 3.8219 $/MWh |
+| Binding security limit | line 25–27 would reach its rating if line 27–28 were lost |
 | **Shrinking line ratings** (base demand) | |
-| First congested line | 6–8, at 76.44% of the ratings |
-| Ratings at 75% | cost 565.97 $/h, lines 6–8 and 25–27 binding, LMPs 3.65–7.18 $/MWh |
-| Ratings at 72% | cost 589.58 $/h, four lines binding, LMPs 3.02–39.65 $/MWh |
-| No feasible dispatch | below 71.67% of the ratings |
+| First binding limit | below 120.60% of the ratings |
+| No N-1 secure dispatch | below 93.75% of the ratings |
 | **Growing demand** (full ratings) | |
-| First congested line | 25–27, at 222.3 MW |
-| At 255.4 MW | congestion adds 3.59 $/h, LMPs 4.03–12.75 $/MWh, three lines binding |
-| Largest demand the network can carry | 259.5 MW, although generation could supply 335 MW |
+| First binding limit | 178.2 MW |
+| Largest N-1 secure demand | 201.8 MW, although generation could supply 335 MW |
 
-Validation: OSQP agrees with Clarabel to within 1e-5 in cost, dispatch and prices; the
-full KKT conditions, including the generator-limit multipliers, hold to within 1e-8 at
-every checked solution; and the cost increase from a small extra demand at a bus
-converges to that bus's LMP.
+Both feasibility limits come from **bus 8**: it has the largest load (30 MW), no
+generator, and only two supply lines (6–8 and 8–28), each rated 32 MW. After losing
+either, the other must carry all of bus 8's load whatever the dispatch, so the ratings
+must be at least 30/32 = 93.75% of nominal and demand can grow by at most 32/30.
+
+Validation: OSQP agrees with Clarabel to within 1e-7 on every case; the KKT conditions,
+including all generator- and line-limit multipliers, hold to within 1e-8; the cost
+increase from a small extra demand converges to the LMP; and a test re-solves the power
+flow for every secured outage directly and confirms no line exceeds its rating.
 
 ## Libraries used
 
@@ -114,31 +131,34 @@ python -m venv .venv
 source .venv/bin/activate          # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-python run_all.py                  # all experiments, results/ and a printed summary (~3 s)
-pytest                             # 24 tests
+python run_all.py                  # all experiments, results/ and a printed summary (~7 s)
+pytest                             # 26 tests
 ```
 
 `run_all.py` writes to `results/`:
 
 | File | Contents |
 |---|---|
-| `validation.csv` | Clarabel vs OSQP and KKT residuals for six cases |
-| `congestion_sweep.csv` | DC-OPF, line ratings from 100% down to 70%: cost, every LMP, binding lines, dispatch |
+| `validation.csv` | Clarabel vs OSQP and KKT residuals for five cases |
+| `rating_sweep.csv` | SC-OPF, line ratings from 130% down to 90%: cost, every LMP, binding limits, dispatch |
 | `ed_demand_sweep.csv` | Economic dispatch (no network), 50% to 175% of base demand: price, dispatch, limit multipliers |
-| `network_demand_sweep.csv` | DC-OPF for the same demands: cost, congestion cost, every LMP, binding lines |
+| `network_demand_sweep.csv` | SC-OPF for the same demands: cost, extra cost over ED, every LMP, binding limits |
 | `price_check.csv` | Cost increase per MW of extra demand at bus 8 vs its LMP |
 | `fig1_price_vs_demand.png` | ED price vs demand, with the demand at which each generator reaches its limit |
-| `fig2_cost_and_spread_vs_rating.png` | Cost and price spread as ratings shrink |
-| `fig3_lmp_by_bus.png` | Prices at every bus for 100%, 75% and 72% ratings |
-| `fig4_line_loading.png` | Flow as a share of each line's rating |
-| `fig5_network_demand.png` | Congestion cost and price spread as demand grows on the network |
+| `fig2_cost_and_spread_vs_rating.png` | SC-OPF cost and price spread as ratings shrink |
+| `fig3_lmp_by_bus.png` | SC-OPF prices at every bus for 125%, 100% and 94% ratings |
+| `fig4_line_loading.png` | Each line's flow as a share of its rating: intact network and worst case after any outage |
+| `fig5_network_demand.png` | Extra cost over ED and price spread as demand grows |
+
+In the CSV files a binding post-outage limit is written `28-27 out>25-27`: if line
+28–27 is lost, line 25–27 is at its rating.
 
 ## Structure
 
 ```
 data/case30.m        IEEE 30-bus case (MATPOWER format)
 opf/case.py          Reads the MATPOWER file
-opf/model.py         EconomicDispatch and DCOPF models (CVXPY + Clarabel), KKT checks
+opf/model.py         EconomicDispatch and SCOPF models (CVXPY + Clarabel), KKT checks
 opf/experiments.py   Validation, sweeps, boundary searches, price checks
 opf/plots.py         The five figures
 run_all.py           Runs everything and prints the summary
