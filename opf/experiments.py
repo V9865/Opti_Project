@@ -1,7 +1,5 @@
 """Experiments: validation, rating and demand sweeps, boundaries and price checks.
 
-The network model throughout is the N-1 security-constrained DC-OPF (SCOPF).
-
 Every function returns plain Python data; run_all.py writes it to results/.
 """
 
@@ -13,8 +11,7 @@ import cvxpy as cp
 import numpy as np
 
 from opf.case import Case
-from opf.model import SCOPF, EconomicDispatch
-
+from opf.model import DCOPF, EconomicDispatch
 
 def _osqp_settings() -> dict:
     """Tight OSQP settings; the polish option was renamed in OSQP 1.0."""
@@ -46,14 +43,14 @@ def validation(case: Case) -> list[dict]:
             solve_time_ms=1e3 * main.solve_time,
         ))
 
-    sc = SCOPF(case)
-    for label, load, rate in [("base", 1.0, 1.0), ("ratings 95%", 1.0, 0.95),
-                              ("load 105%", 1.05, 1.0)]:
-        main = sc.solve(load_scale=load, rate_scale=rate)
-        kkt = sc.kkt_residual()
-        other = sc.solve(load_scale=load, rate_scale=rate, solver=cp.OSQP, **OSQP_SETTINGS)
+    dc = DCOPF(case)
+    for label, load, rate in [("base", 1.0, 1.0), ("ratings 75%", 1.0, 0.75),
+                              ("ratings 72%", 1.0, 0.72), ("load 120%", 1.2, 1.0)]:
+        main = dc.solve(load_scale=load, rate_scale=rate)
+        kkt = dc.kkt_residual()
+        other = dc.solve(load_scale=load, rate_scale=rate, solver=cp.OSQP, **OSQP_SETTINGS)
         rows.append(dict(
-            problem="SC-OPF", scenario=label, cost=main.cost,
+            problem="DC-OPF", scenario=label, cost=main.cost,
             osqp_cost_diff=abs(other.cost - main.cost),
             osqp_max_dp=np.abs(other.dispatch - main.dispatch).max(),
             osqp_max_dlmp=np.abs(other.lmp - main.lmp).max(),
@@ -63,28 +60,19 @@ def validation(case: Case) -> list[dict]:
     return rows
 
 
-def _binding_text(case: Case, result) -> tuple[str, str]:
-    """Binding lines in the intact network, and 'outage>line' pairs after outages."""
-    intact = ";".join(case.line_name(k) for k in result.binding_lines)
-    outages = ";".join(f"{case.line_name(a)} out>{case.line_name(b)}"
-                       for a, b in result.binding_outages)
-    return intact, outages
-
-
-def rating_sweep(case: Case, start: float = 1.30, stop: float = 0.90,
-                 step: float = 0.005) -> list[dict]:
-    """SC-OPF with every line rating scaled from `start` down to `stop` (base demand)."""
-    model = SCOPF(case)
+def congestion_sweep(case: Case, start: float = 1.0, stop: float = 0.70,
+                     step: float = 0.005) -> list[dict]:
+    """Scale every line rating from `start` down to `stop` and record the results."""
+    model = DCOPF(case)
     rows = []
     for scale in np.round(np.arange(start, stop - 1e-9, -step), 3):
         r = model.solve(rate_scale=scale)
         row = dict(scale=float(scale), status=r.status)
         if r.optimal:
-            intact, outages = _binding_text(case, r)
             row.update(
                 cost=r.cost, lmp_min=r.lmp.min(), lmp_max=r.lmp.max(),
                 lmp_spread=r.lmp.max() - r.lmp.min(),
-                binding_intact=intact, binding_after_outage=outages,
+                binding_lines=";".join(case.line_name(k) for k in r.binding_lines),
                 **{f"P{i + 1}": v for i, v in enumerate(r.dispatch)},
                 **{f"lmp_bus{case.bus_ids[k]}": v for k, v in enumerate(r.lmp)},
             )
@@ -116,13 +104,13 @@ def ed_demand_sweep(case: Case, start: float = 0.5, stop: float = 1.75,
 
 def network_demand_sweep(case: Case, start: float = 0.5, stop: float = 1.75,
                          step: float = 0.025, rate_scale: float = 1.0) -> list[dict]:
-    """SC-OPF for the same load scale factors, compared with economic dispatch.
+    """DC-OPF for the same load scale factors, with the full network and line limits.
 
     Every bus load is scaled by the same factor. The cost difference from
-    economic dispatch is what the network and N-1 security add, and the LMP
-    spread shows how far nodal prices separate.
+    economic dispatch is the cost of congestion, and the LMP spread shows how
+    far nodal prices separate.
     """
-    network, no_network = SCOPF(case), EconomicDispatch(case)
+    network, no_network = DCOPF(case), EconomicDispatch(case)
     rows = []
     for scale in np.round(np.arange(start, stop + 1e-9, step), 3):
         r = network.solve(load_scale=scale, rate_scale=rate_scale)
@@ -130,11 +118,10 @@ def network_demand_sweep(case: Case, start: float = 0.5, stop: float = 1.75,
         row = dict(scale=float(scale), demand_mw=case.demand.sum() * scale, status=r.status,
                    ed_status=e.status, ed_cost=e.cost if e.optimal else np.nan)
         if r.optimal:
-            intact, outages = _binding_text(case, r)
             row.update(
-                cost=r.cost, network_cost=r.cost - e.cost,
+                cost=r.cost, congestion_cost=r.cost - e.cost,
                 lmp_min=r.lmp.min(), lmp_max=r.lmp.max(), lmp_spread=r.lmp.max() - r.lmp.min(),
-                binding_intact=intact, binding_after_outage=outages,
+                binding_lines=";".join(case.line_name(k) for k in r.binding_lines),
                 **{f"lmp_bus{case.bus_ids[k]}": v for k, v in enumerate(r.lmp)},
             )
         rows.append(row)
@@ -163,10 +150,10 @@ def boundary(case: Case, low: float, high: float, test, vary: str = "rate",
 
     test(result) must be True at `high` and False at `low`. `vary` chooses which
     factor changes: "rate" (line ratings) or "load" (every bus demand). A solve
-    that ends "unknown" (only possible within about 1e-4 of the feasibility
-    boundary) counts as infeasible, the safe side.
+    that ends "unknown" (possible only right at the feasibility boundary) is not
+    "optimal", so every test below counts it on the infeasible side.
     """
-    model = SCOPF(case)
+    model = DCOPF(case)
     while high - low > tol:
         mid = 0.5 * (low + high)
         with warnings.catch_warnings():
@@ -181,29 +168,25 @@ def boundary(case: Case, low: float, high: float, test, vary: str = "rate",
     return 0.5 * (low + high)
 
 
-def _unconstrained(result) -> bool:
-    """Optimal with no line at its rating, in the intact network or after any outage."""
-    return result.optimal and not result.binding_lines and not result.binding_outages
-
-
-def first_binding_scale(case: Case) -> float:
-    """Largest rating scale at which a line limit (intact or post-outage) binds."""
-    return boundary(case, 0.5, 2.0, _unconstrained)
+def first_congestion_scale(case: Case) -> float:
+    """Largest rating scale at which some line becomes binding (base demand)."""
+    return boundary(case, 0.70, 1.0, lambda r: r.optimal and not r.binding_lines)
 
 
 def infeasibility_scale(case: Case) -> float:
-    """Rating scale below which no dispatch is N-1 secure."""
-    return boundary(case, 0.5, 2.0, lambda r: r.optimal)
+    """Rating scale below which no dispatch can meet the base demand."""
+    return boundary(case, 0.50, 1.0, lambda r: r.optimal)
 
 
-def first_binding_load(case: Case) -> float:
-    """Smallest load scale at which a line limit (intact or post-outage) binds."""
-    return boundary(case, 0.3, 2.0, lambda r: not _unconstrained(r), vary="load")
+def first_congestion_load(case: Case) -> float:
+    """Smallest load scale at which some line becomes binding (full ratings)."""
+    # test is True on the high side, so ask "is it congested or infeasible?"
+    return boundary(case, 0.5, 2.0, lambda r: not (r.optimal and not r.binding_lines), vary="load")
 
 
-def max_secure_load(case: Case) -> float:
-    """Largest load scale for which an N-1 secure dispatch exists."""
-    return boundary(case, 0.3, 2.0, lambda r: not r.optimal, vary="load")
+def max_network_load(case: Case) -> float:
+    """Largest load scale the network can carry within its line ratings."""
+    return boundary(case, 0.5, 2.0, lambda r: not r.optimal, vary="load")
 
 
 def price_check(case: Case, bus: int, rate_scale: float = 1.0,
@@ -211,11 +194,12 @@ def price_check(case: Case, bus: int, rate_scale: float = 1.0,
     """Add a little demand at one bus and compare the cost increase per MW with its LMP.
 
     The LMP is a derivative: the cost of the next small amount of power. For a
-    small step the cost increase per MW matches it. A large step can change which
-    limits bind, which changes the cost faster than the LMP predicts.
+    small step the cost increase per MW matches it. A large step can push other
+    lines to their limits, which raises the cost faster than the LMP predicts.
+    The extra demand is a parameter value, so one compiled model serves all steps.
     """
     k = int(np.flatnonzero(case.bus_ids == bus)[0])
-    model = SCOPF(case)
+    model = DCOPF(case)
     base = model.solve(rate_scale=rate_scale)
     rows = []
     for step in steps:
@@ -224,9 +208,7 @@ def price_check(case: Case, bus: int, rate_scale: float = 1.0,
         perturbed = model.solve(rate_scale=rate_scale, extra_demand=extra)
         rows.append(dict(
             bus=bus, rate_scale=rate_scale, step_mw=step, lmp=base.lmp[k],
-            status_after=perturbed.status,
             cost_increase_per_mw=(perturbed.cost - base.cost) / step,
-            binding_after_outage=";".join(f"{case.line_name(a)} out>{case.line_name(b)}"
-                                          for a, b in perturbed.binding_outages),
+            binding_lines_after=";".join(case.line_name(j) for j in perturbed.binding_lines),
         ))
     return rows
