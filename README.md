@@ -1,7 +1,21 @@
-# Economic Dispatch and DC Optimal Power Flow with CVXPY
+# Economic Dispatch and DC Optimal Power Flow using Quadratic Programming
 
-A self-contained reference implementation of economic dispatch (ED) and DC optimal
-power flow (DC-OPF) with transmission line limits on the IEEE 30-bus test system,
+**Team:** Albert and Einstein
+
+| Member | Part |
+|---|---|
+| Rishabh Roy Choudhury | Problem, data and mathematical formulation |
+| Varshith Tadiparthi | Solver, implementation and validation |
+| B. Rithwik | Experiments, results and analysis |
+
+**Short description.** We find the cheapest way to run the 6 generators of the IEEE
+30-bus power system: first ignoring the network (economic dispatch, ED), then with every
+transmission line limit (DC optimal power flow, DC-OPF). Both are convex quadratic
+programs solved with CVXPY and Clarabel. Their Lagrange multipliers are electricity
+prices, equal at every bus until lines congest, then splitting apart.
+
+This repository is a self-contained implementation of ED and DC-OPF
+with transmission line limits on the IEEE 30-bus test system,
 solved with an established convex-optimization solver. One command builds the models,
 runs every experiment, checks the answers, draws the figures and prints a summary.
 The full write-up is in [REPORT.md](REPORT.md).
@@ -21,12 +35,12 @@ minimum cost, every generator stays within its limits and no transmission line
 exceeds its rating.
 
 - **Economic dispatch** ignores the network:
-  minimise Σ(b_i P_i + c_i P_i²) subject to Σ P_i = D and P_min ≤ P ≤ P_max.
+  minimise Σ(a_i + b_i P_i + c_i P_i²) subject to Σ P_i = D and P_min ≤ P ≤ P_max.
 - **DC optimal power flow** adds the network with the linear DC power-flow model. The
   variables are the generator outputs P and the bus voltage angles θ:
 
   ```
-  minimise    Σ (b_i P_i + c_i P_i²)
+  minimise    Σ (a_i + b_i P_i + c_i P_i²)
   subject to  C_g P − S_base B_bus θ = d          (power balance at each bus)
               θ_ref = 0                            (reference angle)
               |S_base diag(1/x) C θ| ≤ F_max       (line ratings, intact network)
@@ -119,7 +133,7 @@ source .venv/bin/activate          # Windows PowerShell: .\.venv\Scripts\Activat
 pip install -r requirements.txt
 
 python run_all.py                  # all experiments, results/ and a printed summary (~3 s)
-pytest                             # 28 tests
+pytest                             # 30 tests
 ```
 
 `run_all.py` writes to `results/`:

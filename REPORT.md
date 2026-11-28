@@ -1,7 +1,8 @@
 # Economic Dispatch and DC Optimal Power Flow on the IEEE 30-Bus System
 
-A reference write-up. Every number below is produced by `python run_all.py`; the
-figures are in `results/`.
+**Team Albert and Einstein:** Rishabh Roy Choudhury, Varshith Tadiparthi, B. Rithwik
+
+Every number below is produced by `python run_all.py`; the figures are in `results/`.
 
 ## 1. Problem statement and motivation
 
@@ -31,8 +32,9 @@ security-constrained OPF: N-1 contingencies are not modelled (Section 5).
 
 ## 2. Mathematical formulation
 
-**Data.** Generator i has cost b_i P_i + c_i P_i² ($/h) with c_i > 0 and limits
-P_min,i ≤ P_i ≤ P_max,i. Bus k has demand d_k. Line l from bus f to bus t has reactance
+**Data.** Generator i has cost a_i + b_i P_i + c_i P_i² ($/h) with c_i > 0 and limits
+P_min,i ≤ P_i ≤ P_max,i. The constant a_i is 0 for every generator in this case, so it
+is left out of the equations below (the code includes it). Bus k has demand d_k. Line l from bus f to bus t has reactance
 x_l (p.u.) and rating F_max,l (MW). C is the 41 × 30 line-bus incidence matrix (+1 at the
 from-bus, −1 at the to-bus), C_g the 30 × 6 generator-bus matrix and
 B_bus = Cᵀ diag(1/x) C.

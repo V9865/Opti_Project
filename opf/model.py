@@ -1,8 +1,8 @@
 """Economic dispatch and DC optimal power flow as convex QPs in CVXPY.
 
-Both models are built once with CVXPY parameters for the load and line-rating
-scale factors, so a sweep re-solves the same compiled problem instead of
-rebuilding it. The default solver is Clarabel, an interior-point method for
+Both models are built once with CVXPY parameters (ED: the load scale factor;
+DC-OPF: the bus demand vector and the line-rating scale factor), so a sweep
+re-solves the same compiled problem instead of rebuilding it. The default solver is Clarabel, an interior-point method for
 convex conic programs (which include QPs) that returns accurate dual values;
 the electricity prices are read directly from those duals.
 """
@@ -77,11 +77,12 @@ def _status(problem: cp.Problem) -> str:
 
 
 def _cost(case: Case, p: cp.Expression) -> cp.Expression:
-    return case.b @ p + case.c @ cp.square(p)
+    """Total cost sum(a_i + b_i P_i + c_i P_i^2) in $/h."""
+    return case.a.sum() + case.b @ p + case.c @ cp.square(p)
 
 
 class EconomicDispatch:
-    """min sum(b_i P_i + c_i P_i^2)  s.t.  sum(P) = D * load_scale,  P_min <= P <= P_max."""
+    """min sum(a_i + b_i P_i + c_i P_i^2)  s.t.  sum(P) = D * load_scale,  P_min <= P <= P_max."""
 
     def __init__(self, case: Case):
         self.case = case
@@ -159,7 +160,7 @@ class DCOPF:
     """DC optimal power flow on the full network.
 
     Variables: generator outputs P (MW) and bus voltage angles theta (rad).
-        min   sum(b_i P_i + c_i P_i^2)
+        min   sum(a_i + b_i P_i + c_i P_i^2)
         s.t.  C_g P - S_base * B_bus theta = d                  (power balance at every bus, dual = LMP)
               theta_ref = 0
               |S_base * diag(1/x) C theta| <= F_max * rate_scale (line ratings)
@@ -177,7 +178,7 @@ class DCOPF:
         gen_map = np.zeros((n_bus, n_gen))
         gen_map[case.gen_bus, np.arange(n_gen)] = 1.0
 
-        self.demand = cp.Parameter(n_bus, nonneg=True, value=case.demand.copy())
+        self.demand = cp.Parameter(n_bus, value=case.demand.copy())
         self.rate_scale = cp.Parameter(nonneg=True, value=1.0)
         self.p = cp.Variable(n_gen)
         self.theta = cp.Variable(n_bus)

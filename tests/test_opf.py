@@ -7,8 +7,7 @@ import numpy as np
 import pytest
 
 from opf import experiments
-from opf.case import load_case
-from opf.case import Case
+from opf.case import Case, load_case
 from opf.model import DCOPF, EconomicDispatch, network_matrices
 
 CASE = load_case(Path(__file__).resolve().parents[1] / "data" / "case30.m")
@@ -214,3 +213,20 @@ def test_load_boundaries() -> None:
     total = CASE.demand.sum()
     assert experiments.first_congestion_load(CASE) * total == pytest.approx(222.3, abs=0.1)
     assert experiments.max_network_load(CASE) * total == pytest.approx(259.5, abs=0.1)
+
+
+def test_constant_cost_term_is_added() -> None:
+    # A constant a_i shifts the cost but not the dispatch or the prices.
+    base = EconomicDispatch(CASE).solve()
+    shifted_case = Case(**{**CASE.__dict__, "a": CASE.a + 10.0})
+    shifted = DCOPF(shifted_case).solve()
+    assert shifted.cost == pytest.approx(base.cost + 10.0 * CASE.n_gen, abs=1e-6)
+    np.testing.assert_allclose(shifted.dispatch, base.dispatch, atol=1e-6)
+
+
+def test_negative_bus_demand_is_accepted(dcopf: DCOPF) -> None:
+    # A bus may have negative demand (net injection); total demand is unchanged here.
+    extra = np.zeros(CASE.n_bus)
+    k = int(np.flatnonzero(CASE.demand == 0)[0])
+    extra[k], extra[np.argmax(CASE.demand)] = -1.0, 1.0
+    assert dcopf.solve(extra_demand=extra).optimal

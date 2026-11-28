@@ -1,4 +1,4 @@
-"""The four result figures, saved as PNG files."""
+"""The five result figures, saved as PNG files."""
 
 from __future__ import annotations
 

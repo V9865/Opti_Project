@@ -16,7 +16,7 @@ import numpy as np
 
 @dataclass
 class Case:
-    """Power system data in MW, per-unit reactances and $/h cost coefficients."""
+    """Power system data in MW, per-unit reactances and cost coefficients a, b, c."""
 
     base_mva: float
     bus_ids: np.ndarray      # (n_bus,) external bus numbers
@@ -25,6 +25,7 @@ class Case:
     gen_bus: np.ndarray      # (n_gen,) 0-based bus index of each generator
     p_min: np.ndarray        # (n_gen,) MW
     p_max: np.ndarray        # (n_gen,) MW
+    a: np.ndarray            # (n_gen,) constant cost coefficient, $/h
     b: np.ndarray            # (n_gen,) linear cost coefficient, $/MWh
     c: np.ndarray            # (n_gen,) quadratic cost coefficient, $/MW^2h
     from_bus: np.ndarray     # (n_line,) 0-based
@@ -97,6 +98,7 @@ def load_case(path: str | Path) -> Case:
         gen_bus=np.array([index[int(v)] for v in gen[on, 0]]),
         p_min=gen[on, 9],
         p_max=gen[on, 8],
+        a=gencost[on, 6],
         b=gencost[on, 5],
         c=gencost[on, 4],
         from_bus=np.array([index[int(v)] for v in br[:, 0]]),
