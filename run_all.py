@@ -3,10 +3,7 @@
     python run_all.py
 """
 
-from __future__ import annotations
-
 import csv
-import sys
 import time
 from pathlib import Path
 
@@ -18,7 +15,6 @@ from opf.model import DCOPF, EconomicDispatch
 
 ROOT = Path(__file__).resolve().parent
 RESULTS = ROOT / "results"
-LINE = "=" * 64
 
 
 def write_csv(rows: list[dict], name: str) -> None:
@@ -35,22 +31,14 @@ def write_csv(rows: list[dict], name: str) -> None:
 
 
 def main() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")  # safe when redirected on Windows
-
     RESULTS.mkdir(exist_ok=True)
     start = time.perf_counter()
 
     # -------------------------------------------------- Load case
     case = load_case(ROOT / "data" / "case30.m")
     total_demand = case.demand.sum()
-    print(
-        f"Loaded IEEE 30-bus case: {case.n_bus} buses, {case.n_gen} generators, "
-        f"{case.n_line} lines, {total_demand:.1f} MW demand"
-    )
 
     # -------------------------------------------------- Solve and validate
-    print("Solving and validating ...")
     ed = EconomicDispatch(case).solve()
     dc_model = DCOPF(case)
     base = dc_model.solve()
@@ -59,7 +47,6 @@ def main() -> None:
     write_csv(validation, "validation.csv")
 
     # -------------------------------------------------- Parameter sweeps
-    print("Running sweeps ...")
     congestion = experiments.congestion_sweep(case)
     write_csv(congestion, "congestion_sweep.csv")
 
@@ -82,7 +69,6 @@ def main() -> None:
     write_csv(checks, "price_check.csv")
 
     # -------------------------------------------------- Figures
-    print("Drawing figures ...")
     plots.price_vs_demand(
         demand,
         kinks,
@@ -122,153 +108,63 @@ def main() -> None:
     )
 
     # -------------------------------------------------- Summary of results
-    print(f"\n{LINE}\nSUMMARY OF RESULTS  (solver: CVXPY + Clarabel)\n{LINE}")
-
-    # Base case
-    print(f"Base case, {total_demand:.1f} MW, no congestion:")
-    print(f"  Minimum cost : {base.cost:.2f} $/h  (economic dispatch: {ed.cost:.2f} $/h)")
-    print(f"  Price        : {base.lmp.min():.4f} $/MWh at every bus")
-
-    dispatch_str = ", ".join(
-        f"G{i + 1} {p:.2f}" for i, p in enumerate(base.dispatch)
-    )
-    print(f"  Dispatch (MW): {dispatch_str}")
-
-    marginal_costs = case.b + 2 * case.c * base.dispatch
-    mc_str = ", ".join(f"{m:.4f}" for m in marginal_costs)
-    print(f"  Marginal cost of each generator: {mc_str}")
-    print("  (all equal to the price, because no generator is at a limit)")
-
-    # KKT condition at 300 MW
-    ed_model = EconomicDispatch(case)
-    high = ed_model.solve(load_scale=300 / total_demand)
-    _, mu_upper = ed_model.limit_multipliers()
-    at_max = [
-        i for i in range(case.n_gen)
-        if high.dispatch[i] >= case.p_max[i] - 1e-6
-    ]
-
-    print(f"  At 300 MW (price {high.lmp[0]:.4f}), generators at P_max run below the price;")
-    print("  KKT: marginal cost = price - mu_upper:")
-    for i in at_max:
-        gen_mc = case.b[i] + 2 * case.c[i] * high.dispatch[i]
-        print(f"    G{i + 1}: {gen_mc:.4f} = {high.lmp[0]:.4f} - {mu_upper[i]:.4f}")
-
-    # Validation table
-    print("\nValidation (OSQP as a second solver; KKT residual of the Clarabel solution):")
-    header = (
-        f"  {'Problem':<8}"
-        f"{'Scenario':<13}"
-        f"{'Cost':>9}"
-        f"{'|dCost|':>10}"
-        f"{'|dP|':>10}"
-        f"{'|dLMP|':>10}"
-        f"{'KKT':>10}"
-        f"{'ms':>7}"
-    )
-    print(header)
-
-    for r in validation:
-        row_str = (
-            f"  {r['problem']:<8}"
-            f"{r['scenario']:<13}"
-            f"{r['cost']:>9.2f}"
-            f"{r['osqp_cost_diff']:>10.1e}"
-            f"{r['osqp_max_dp']:>10.1e}"
-            f"{r['osqp_max_dlmp']:>10.1e}"
-            f"{r['kkt_residual']:>10.1e}"
-            f"{r['solve_time_ms']:>7.1f}"
-        )
-        print(row_str)
-
-    # Price sensitivity
-    print("\nPrices are marginal costs (extra demand at bus 8, cost increase per MW vs LMP):")
-    for rate in (1.0, 0.75):
-        rows = [c for c in checks if c["rate_scale"] == rate]
-        steps = ", ".join(
-            f"{c['step_mw']:g} MW -> {c['cost_increase_per_mw']:.4f}"
-            for c in rows
-        )
-        print(f"  Ratings {rate * 100:.0f}% (LMP {rows[0]['lmp']:.4f}): {steps}")
-
-    congested_before = set(
-        case.line_name(k)
-        for k in dc_model.solve(rate_scale=0.75).binding_lines
-    )
-    after_1mw = next(
-        c for c in checks
-        if c["rate_scale"] == 0.75 and c["step_mw"] == 1.0
-    )
-    extra = sorted(
-        set(after_1mw["binding_lines_after"].split(";"))
-        - congested_before
-        - {""}
-    )
-    if extra:
-        extra_str = ", ".join(extra)
-        print(
-            f"  (at 75%, a full 1 MW also congests line(s) {extra_str}, "
-            "so the cost rises faster than the LMP)"
-        )
-
-    # Congestion sweep
-    print("\nLine congestion as ratings are scaled down:")
-    solved_binding = dc_model.solve(rate_scale=first_congestion - 1e-4).binding_lines
-    binding_str = ", ".join(case.line_name(k) for k in solved_binding)
-    print(
-        f"  First congestion at {first_congestion * 100:.2f}% of ratings "
-        f"(line {binding_str})"
-    )
-
-    for s in (0.75, 0.72):
-        r = dc_model.solve(rate_scale=s)
-        binding_lines = ", ".join(case.line_name(k) for k in r.binding_lines)
-        print(
-            f"  At {s * 100:.0f}%: cost {r.cost:.2f} $/h, "
-            f"LMPs {r.lmp.min():.2f} to {r.lmp.max():.2f} $/MWh, "
-            f"binding {binding_lines}"
-        )
-
-    print(f"  Infeasible below {infeasible_below * 100:.2f}% of ratings")
-
-    # Growing demand sweep
-    print("\nGrowing demand with the network (DC-OPF, every bus load scaled together):")
-    print(
-        f"  First congestion at {congestion_load * total_demand:.1f} MW "
-        f"(load x {congestion_load:.4f})"
-    )
-
-    for target in (1.2, 1.35):
-        r = next(x for x in network_demand if abs(x["scale"] - target) < 1e-9)
-        lines_formatted = r["binding_lines"].replace(";", ", ")
-        print(
-            f"  At {r['demand_mw']:.1f} MW: cost {r['cost']:.2f} $/h "
-            f"(+{r['congestion_cost']:.2f} vs no network), "
-            f"LMPs {r['lmp_min']:.2f} to {r['lmp_max']:.2f}, "
-            f"binding {lines_formatted}"
-        )
-
-    print(
-        f"  The network can carry at most {max_load * total_demand:.1f} MW, "
-        f"although the generators could supply {case.p_max.sum():.0f} MW"
-    )
-
-    # Economic dispatch kinks
-    in_range = [k for k in kinks if k[2] <= max(r["demand_mw"] for r in demand)]
-    kinks_str = ", ".join(f"G{g} {d:.2f} MW" for g, _, d in in_range)
-    print("\nEconomic dispatch: demand at which each generator reaches its limit (Figure 1 kinks):")
-    print(f"  {kinks_str}")
-
-    # Timing & output footer
-    n_solves = (
-        len(congestion)
-        + len(demand)
-        + 2 * len(network_demand)
-        + 2 * len(validation)
-    )
     elapsed = time.perf_counter() - start
-    print(f"\n{n_solves}+ optimisation problems solved in {elapsed:.1f} s")
-    print(f"Tables and figures saved in {RESULTS}\n{LINE}")
+
+    # 1. Dataset summary
+    print("\nOPTIMIZATION PROJECT — RESULTS SUMMARY\n")
+    print(
+        f"Dataset: IEEE 30-bus | {case.n_bus} buses | {case.n_gen} generators | "
+        f"{case.n_line} lines | {total_demand:.1f} MW demand\n"
+    )
+
+    # 2. Base-case comparison
+    uniform_price = np.allclose(base.lmp, base.lmp[0], atol=1e-4)
+    price_note = "(uniform across all buses)" if uniform_price else "(varies by bus)"
+    dispatch_str = ", ".join(
+        f"G{i + 1}: {p:.1f} MW" for i, p in enumerate(base.dispatch)
+    )
+
+    print("BASE CASE")
+    print(f"- Economic Dispatch cost: ${ed.cost:.2f}/hour")
+    print(f"- DC-OPF cost: ${base.cost:.2f}/hour")
+    print(f"- System marginal price: ${base.lmp.min():.2f}/MWh {price_note}")
+    print(f"- Generator dispatch: {dispatch_str}\n")
+
+    # 3. Validation summary
+    max_solver_diff = max(
+        max(r["osqp_cost_diff"], r["osqp_max_dp"], r["osqp_max_dlmp"])
+        for r in validation
+    )
+    max_kkt = max(r["kkt_residual"] for r in validation)
+    solvers_agree = "PASS" if max_solver_diff < 1e-4 else "FAIL"
+
+    print("VALIDATION")
+    print(f"- Clarabel vs OSQP: {solvers_agree} (max diff: {max_solver_diff:.1e})")
+    print(f"- Maximum KKT residual: {max_kkt:.1e}\n")
+
+    # 4. Congestion analysis
+    first_cong_lines = ", ".join(
+        case.line_name(k)
+        for k in dc_model.solve(rate_scale=first_congestion - 1e-4).binding_lines
+    )
+    binding_75 = ", ".join(case.line_name(k) for k in congested.binding_lines)
+
+    print("CONGESTION")
+    print(f"- First congestion: {first_congestion * 100:.1f}% line ratings (line {first_cong_lines})")
+    print(f"- At 75% ratings: cost ${congested.cost:.2f}/hour")
+    print(f"- LMP range: ${congested.lmp.min():.2f}–${congested.lmp.max():.2f}/MWh")
+    print(f"- Binding lines: {binding_75}")
+    print(f"- Infeasible below: {infeasible_below * 100:.1f}% line ratings\n")
+
+    # 5. Demand analysis
+    print("DEMAND")
+    print(f"- First congestion: {congestion_load * total_demand:.1f} MW")
+    print(f"- Maximum network-supported demand: {max_load * total_demand:.1f} MW")
+    print(f"- Total generator capacity: {case.p_max.sum():.1f} MW\n")
+
+    # 6. Execution summary
+    print(f"Execution time: {elapsed:.1f} seconds")
+    print("Outputs saved in: results/\n")
 
 
 if __name__ == "__main__":
